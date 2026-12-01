@@ -203,6 +203,7 @@ copy_dev () {
         py_tag="py${pyver#python}"
         py_tag="${py_tag//./}"
         scp "${lxc_ip}:runserver-${py_tag}.log" "out/dev_runserver-${py_tag}.log" || true
+        scp "${lxc_ip}:pip-freeze-${py_tag}.txt" "out/dev_pip-freeze-${py_tag}.txt" || true
     done
 }
 
@@ -399,6 +400,13 @@ _devtest_innervm_run () {
 
         ssh -t  $lxc_ip "${plugins_pfx}git clone --depth=1 -b $branch_id $repo_id/${app_repo} || git clone --depth=1 $repo_id/${app_repo}"
     done
+    # log which branch and commit of each repository is going to be tested
+    echo "=== Tested revisions ==="
+    echo "${GEM_GIT_PACKAGE}: branch $(git rev-parse --abbrev-ref HEAD), commit $(git log -1 --format='%h %ci %s') (local copy)"
+    for app in $sa_apps; do
+        app_repo="${app_repos[${app/.*/}]}"
+        ssh -t  $lxc_ip "cd ${app_repo} && echo \"${app_repo}: branch \$(git rev-parse --abbrev-ref HEAD), commit \$(git log -1 --format='%h %ci %s')\"" || true
+    done
     ssh -t  $lxc_ip ":
 export GEM_SET_DEBUG=$GEM_SET_DEBUG
 export GEM_GIT_PACKAGE=$GEM_GIT_PACKAGE
@@ -409,9 +417,6 @@ install_with_reqs () {
     local app_reponame
     $(declare -p app_repos)
     app_reponame=\"\${app_repos[\${app/.*/}]}\"
-
-    echo \"Python version:\"
-    python --version
 
     inst_sfx=""
     if [ \"\$app\" == \"\$GEM_GIT_PACKAGE\" ]; then
@@ -445,8 +450,9 @@ kill_port_8800 () {
 }
 
 rem_sig_hand() {
+    local failed_cmd=\"\$BASH_COMMAND\"
     trap ERR
-    echo 'signal trapped'
+    echo \"ERROR with \${GEM_PYTHON_VERSION:-no python version selected yet}: command failed: \$failed_cmd\"
     if [ \"\$GEM_WAIT_BEFORE_CLOSE\" = \"true\" ]; then
          sleep 200000 || true
     fi
@@ -518,6 +524,9 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     for app in \$(python -c 'from openquakeplatform.settings import STANDALONE_APPS ; print(\"\\n\".join(x for x in STANDALONE_APPS))'); do
         install_with_reqs \"\$app\"
     done
+    # record the exact package versions installed for this python version
+    pip freeze > \"\$HOME/pip-freeze-\$GEM_PY_VERSION.txt\"
+    echo \"Installed packages saved in pip-freeze-\$GEM_PY_VERSION.txt\"
 
     rm -f \"\$REQMIRROR\"
 
@@ -601,6 +610,7 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     #     fi
     # done
     pytest --tb=short -vs openquakeplatform/test ../oq-platform-ipt/openquakeplatform_ipt/test
+    echo \"=== \$GEM_PYTHON_VERSION: tests passed ===\"
     sleep 3
     #sleep 40000 || true
     kill \$server
