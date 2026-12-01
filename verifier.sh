@@ -488,7 +488,6 @@ echo "cleanup environment"
 rm -rf \"\$VENV_NAME\"
 sudo rm -rf /var/www/
 # Check if WebUI is already running
-sudo lsof -ti :8800
 PIDS=$(sudo lsof -ti :8800 2>/dev/null || true)
 if [ -n "$PIDS" ]; then
   for pid in $PIDS; do
@@ -559,7 +558,6 @@ export EXTERNAL_TOOLS=\"True\"
 # Check if WebUI is already running
 echo " Check if WebUI is already running before to start"
 #
-sudo lsof -ti :8800
 PIDS=$(sudo lsof -ti :8800 2>/dev/null || true)
 if [ -n "$PIDS" ]; then
   for pid in $PIDS; do
