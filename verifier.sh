@@ -598,7 +598,6 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     done
     if [ \$engine_reply -ne 1 ]; then
         echo \"ERROR: WebUI did not answer on port 8800 with \$GEM_PYTHON_VERSION\"
-        tail -n 50 \"\$HOME/runserver-\$GEM_PY_VERSION.log\" || true
         stop_webui || true
         exit 1
     fi
