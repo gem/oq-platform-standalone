@@ -487,6 +487,17 @@ sleep 60
 echo "cleanup environment"
 rm -rf \"\$VENV_NAME\"
 sudo rm -rf /var/www/
+# Check if WebUI is already running
+PIDS=$(sudo lsof -ti :8080 2>/dev/null || true)
+if [ -n "$PIDS" ]; then
+  for pid in $PIDS; do
+    cmd=$(sudo ps -p "$pid" -o args= 2>/dev/null || echo "unknown")
+    echo "Killing PID $pid: $cmd"
+  done
+  sudo kill $PIDS 2>/dev/null || true
+  sleep 2
+  sudo kill -9 $PIDS 2>/dev/null || true
+fi
 #run it
 \$GEM_PYTHON_VERSION -c \"import sys; print(sys.version)\"
 sleep 2
