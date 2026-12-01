@@ -572,7 +572,6 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     export EXTERNAL_TOOLS=\"True\"
     # make sure no WebUI (e.g. from a previous python version) holds the port,
     # otherwise the tests would run against it
-    stop_webui
     oq webui start -s &> \"runserver-\$GEM_PY_VERSION.log\" &
     server=\$!
     echo \"\$server\" > /tmp/server.pid
