@@ -575,7 +575,7 @@ for ti in \$(seq 1 50); do
         engine_reply=1
         break
     fi
-    sleep 2
+    sleep 30
 done
 if [ \$engine_reply -ne 1 ]; then
     exit 1
