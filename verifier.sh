@@ -81,8 +81,7 @@ GEM_GIT_REPO="$(echo "${repository:-git@github.com:gem/oq-platform-standalone.gi
 GEM_GIT_PACKAGE="oq-platform-standalone"
 GEM_DEB_PACKAGE="python-${GEM_GIT_PACKAGE}"
 GEM_DEB_SERIE="master"
-GEM_PYTHON_VERSION="python3.11"
-GEM_PY_VERSION="py311"
+GEM_PYTHON_VERSIONS="python3.13 python3.14"
 if [ -z "$GEM_TOOLS_ONLY" ]; then
     GEM_TOOLS_ONLY=${GEM_TOOLS_ONLY}
 fi
@@ -199,7 +198,13 @@ copy_dev () {
     scp "${lxc_ip}:$GEM_GIT_PACKAGE/xunit-platform-dev_py3.xml" "out/" || true
     scp "${lxc_ip}:$GEM_GIT_PACKAGE/dev_*.png" "out/" || true
     scp "${lxc_ip}:example*.zip" "out/" || true
-    scp "${lxc_ip}:runserver.log" "out/dev_runserver.log" || true
+    local pyver py_tag
+    for pyver in $GEM_PYTHON_VERSIONS; do
+        py_tag="py${pyver#python}"
+        py_tag="${py_tag//./}"
+        scp "${lxc_ip}:runserver-${py_tag}.log" "out/dev_runserver-${py_tag}.log" || true
+        scp "${lxc_ip}:pip-freeze-${py_tag}.txt" "out/dev_pip-freeze-${py_tag}.txt" || true
+    done
 }
 
 copy_prod () {
@@ -395,6 +400,13 @@ _devtest_innervm_run () {
 
         ssh -t  $lxc_ip "${plugins_pfx}git clone --depth=1 -b $branch_id $repo_id/${app_repo} || git clone --depth=1 $repo_id/${app_repo}"
     done
+    # log which branch and commit of each repository is going to be tested
+    echo "=== Tested revisions ==="
+    echo "${GEM_GIT_PACKAGE}: branch $(git rev-parse --abbrev-ref HEAD), commit $(git log -1 --format='%h %ci %s') (local copy)"
+    for app in $sa_apps; do
+        app_repo="${app_repos[${app/.*/}]}"
+        ssh -t  $lxc_ip "cd ${app_repo} && echo \"${app_repo}: branch \$(git rev-parse --abbrev-ref HEAD), commit \$(git log -1 --format='%h %ci %s')\"" || true
+    done
     ssh -t  $lxc_ip ":
 export GEM_SET_DEBUG=$GEM_SET_DEBUG
 export GEM_GIT_PACKAGE=$GEM_GIT_PACKAGE
@@ -405,9 +417,6 @@ install_with_reqs () {
     local app_reponame
     $(declare -p app_repos)
     app_reponame=\"\${app_repos[\${app/.*/}]}\"
-
-    echo \"Python version:\"
-    python --version
 
     inst_sfx=""
     if [ \"\$app\" == \"\$GEM_GIT_PACKAGE\" ]; then
@@ -422,19 +431,44 @@ install_with_reqs () {
     fi
 }
 
+# stop the WebUI with 'oq webui stop' (needs the engine venv active) and
+# check that it really stopped: no forced kill, if the WebUI is still
+# running or the 'oq webui start' process did not exit, return an error
+stop_webui () {
+    local server i
+    if ! oq webui stop; then
+        echo \"ERROR: 'oq webui stop' failed\"
+        return 1
+    fi
+    if ! oq webui status | grep -qx stopped; then
+        echo \"ERROR: the WebUI is still running after 'oq webui stop'\"
+        return 1
+    fi
+    if [ -f /tmp/server.pid ]; then
+        server=\"\$(cat /tmp/server.pid)\"
+        # 'oq webui start' exits by itself once its server has stopped
+        for i in \$(seq 1 10); do
+            kill -0 \"\$server\" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 \"\$server\" 2>/dev/null; then
+            echo \"ERROR: 'oq webui start' (PID \$server) still running after 'oq webui stop'\"
+            return 1
+        fi
+        rm -f /tmp/server.pid
+    fi
+}
+
 rem_sig_hand() {
+    local failed_cmd=\"\$BASH_COMMAND\"
     trap ERR
-    echo 'signal trapped'
+    echo \"ERROR with \${GEM_PYTHON_VERSION:-no python version selected yet}: command failed: \$failed_cmd\"
     if [ \"\$GEM_WAIT_BEFORE_CLOSE\" = \"true\" ]; then
          sleep 200000 || true
     fi
-    if [ -f /tmp/server.pid ]; then
-         server=\$(cat /tmp/server.pid)
-         kill \$server
-         sleep 3
-         if kill -0 \$server >/dev/null 2>&1; then
-             kill -KILL \$server
-         fi
+    # the run is already failing: just try to stop the WebUI, if any
+    if command -v oq >/dev/null 2>&1; then
+        stop_webui || true
     fi
 }
 trap rem_sig_hand ERR
@@ -468,106 +502,123 @@ wget \"http://ftp.openquake.org/mirror/mozilla/geckodriver-v\${GEM_GECKODRIVER_V
 tar zxvf \"geckodriver-v\${GEM_GECKODRIVER_VERSION}-linux64.tar.gz\"
 sudo cp geckodriver /usr/local/bin
 
-cd \$HOME
-#run it
-$GEM_PYTHON_VERSION -c \"import sys; print(sys.version)\"
-sleep 2
-$GEM_PYTHON_VERSION -m venv venv
-source venv/bin/activate
-pip --isolated install -U pip
-REQMIRROR=\$(mktemp)
-BUILD_OS=linux64
-
-for app in oq-engine oq-moon oq-platform-standalone; do
-    install_with_reqs \"\$app\"
-done
-for app in \$(python -c 'from openquakeplatform.settings import STANDALONE_APPS ; print(\"\\n\".join(x for x in STANDALONE_APPS))'); do
-    install_with_reqs \"\$app\"
-done
-
-rm -f \"\$REQMIRROR\"
-
-rm -f demos-*.zip
-wget https://artifacts.openquake.org/travis/demos-${plugins_branch_id}.zip || wget https://artifacts.openquake.org/travis/demos-master.zip
-rm -rf demos
-unzip demos-*.zip
-
-# to avoid dates inside .ini files
-export GEM_TIME_INVARIANT_OUTPUTS=y
-
-# variable for numba to compile things
-export NUMBA_DISABLE_JIT=1
-
-# run webui
-echo GEM_TOOLS_ONLY: $GEM_TOOLS_ONLY
-echo TOOLS_DEV: $TOOLS_DEV
-sudo mkdir -p /var/www/webui
-sudo chown -R ubuntu /var/www/webui
-cd oq-engine/openquake/server
-if [ "$GEM_TOOLS_ONLY" ]; then
-    cp local_settings.py.tools local_settings.py
-fi
-# FIXME: indentify which local_settings.py usage instead of ....tools because without it tests fail
-cp local_settings.py.tools local_settings.py
-
-oq engine --upgrade-db
-python manage.py migrate
-for app in \$(python -c 'from openquakeplatform.settings import STANDALONE_APPS ; print(\"\\n\".join(x for x in STANDALONE_APPS))'); do
-    app_name=\"\${app/.*/}\"
-    python manage.py openquake_engine_postinstall \$app_name
-done
-python manage.py loaddata ./fixtures/0001_cookie_consent_required_plus_hide_cookie_bar.json
-python manage.py loaddata ./fixtures/0002_cookie_consent_analytics.json
-python manage.py collectstatic
-cd \$HOME
-export TOOLS_DEV=\"True\"
-export EXTERNAL_TOOLS=\"True\"
-oq webui start -s &> runserver.log &
-server=\$!
-echo \"\$server\" > /tmp/server.pid
-# sleep 4000000
-
-# FIXME Grace time for openquake.server to be started asynchronously
-# should be replaced by a timeboxed loop with an availability check
-sleep 10
-
-cd $GEM_GIT_PACKAGE
-cp openquakeplatform/test/config/moon_config.py.tmpl openquakeplatform/test/config/moon_config.py
-export GEM_OPT_PACKAGES=\"\$(python -c 'from openquakeplatform.settings import STANDALONE_APPS ; print(\",\".join(x for x in STANDALONE_APPS))')\"
-export PYTHONPATH=\$(pwd)/openquakeplatform/test/config
-export DISPLAY=:1
-engine_reply=0
-for ti in \$(seq 1 50); do
-    if curl --max-time 2 -s -o /dev/null -v http://127.0.0.1:8800/v1/ini_defaults ; then
-        engine_reply=1
-        break
+for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
+    cd \$HOME
+    GEM_PY_VERSION=\"py\$(echo \"\$GEM_PYTHON_VERSION\" | sed 's/^python//;s/\.//g')\"
+    VENV_NAME=\"\$HOME/venv-\$GEM_PY_VERSION\"
+    echo \"=== Testing with \$GEM_PYTHON_VERSION (venv: \$VENV_NAME) ===\"
+    if ! command -v \"\$GEM_PYTHON_VERSION\" >/dev/null 2>&1; then
+        echo \"ERROR: \$GEM_PYTHON_VERSION is not installed in the container\"
+        exit 1
     fi
+    echo \"cleanup environment\"
+    rm -rf \"\$VENV_NAME\"
+    sudo rm -rf /var/www/
+    #run it
+    \$GEM_PYTHON_VERSION -c \"import sys; print(sys.version)\"
     sleep 2
-done
-if [ \$engine_reply -ne 1 ]; then
-    exit 1
-fi
-#sleep 40000
-# python -m openquake.moon.nose_runner --failurecatcher dev_py3 -v -s --with-xunit --xunit-file=xunit-platform-dev_py3.xml openquakeplatform/test # || true
+    REQMIRROR=\$(mktemp)
+    BUILD_OS=linux64
+    cd oq-engine
+    \$GEM_PYTHON_VERSION install.py devel --venv \"\$VENV_NAME\"
+    cd \$HOME
+    source \"\$VENV_NAME\"/bin/activate
+    for app in  oq-moon oq-platform-standalone; do
+        install_with_reqs \"\$app\"
+    done
+    for app in \$(python -c 'from openquakeplatform.settings import STANDALONE_APPS ; print(\"\\n\".join(x for x in STANDALONE_APPS))'); do
+        install_with_reqs \"\$app\"
+    done
+    # record the exact package versions installed for this python version
+    pip freeze > \"\$HOME/pip-freeze-\$GEM_PY_VERSION.txt\"
+    echo \"Installed packages saved in pip-freeze-\$GEM_PY_VERSION.txt\"
 
-# REIMPLEMENT A METHOD TO EXTRACT test FOLDERS DYNAMICALLY
-# test_list=\"\"
-# $(declare -p app_repos)
-# for app in \${GEM_OPT_PACKAGES/,/ }; do
-#     app_reponame=\"\${app_repos[\${app/.*/}]}\"
-#     if [ -d \"../\${app_reponame}/test\" ]; then
-#          app_to_test=\"\${app_to_test} ../\${app_reponame}/test\"
-#     fi
-# done
-pytest --tb=short -vs openquakeplatform/test ../oq-platform-ipt/openquakeplatform_ipt/test
-sleep 3
-#sleep 40000 || true
-kill \$server
-sleep 3
-if kill -0 \$server >/dev/null 2>&1; then
-    kill -KILL \$server
-fi
-deactivate
+    rm -f \"\$REQMIRROR\"
+
+    rm -f demos-*.zip
+    wget https://artifacts.openquake.org/travis/demos-${plugins_branch_id}.zip || wget https://artifacts.openquake.org/travis/demos-master.zip
+    rm -rf demos
+    unzip demos-*.zip
+
+    # to avoid dates inside .ini files
+    export GEM_TIME_INVARIANT_OUTPUTS=y
+
+    # variable for numba to compile things
+    export NUMBA_DISABLE_JIT=1
+
+    # run webui
+    echo GEM_TOOLS_ONLY: $GEM_TOOLS_ONLY
+    echo TOOLS_DEV: $TOOLS_DEV
+    sudo mkdir -p /var/www/webui
+    sudo chown -R ubuntu /var/www/webui
+    cd oq-engine/openquake/server
+    if [ "$GEM_TOOLS_ONLY" ]; then
+        cp local_settings.py.tools local_settings.py
+    fi
+    # FIXME: indentify which local_settings.py usage instead of ....tools because without it tests fail
+    cp local_settings.py.tools local_settings.py
+
+    oq engine --upgrade-db
+    python manage.py migrate
+    for app in \$(python -c 'from openquakeplatform.settings import STANDALONE_APPS ; print(\"\\n\".join(x for x in STANDALONE_APPS))'); do
+        app_name=\"\${app/.*/}\"
+        python manage.py openquake_engine_postinstall \$app_name
+    done
+    python manage.py loaddata ./fixtures/0001_cookie_consent_required_plus_hide_cookie_bar.json
+    python manage.py loaddata ./fixtures/0002_cookie_consent_analytics.json
+    python manage.py collectstatic
+    cd \$HOME
+    export TOOLS_DEV=\"True\"
+    export EXTERNAL_TOOLS=\"True\"
+    # make sure no WebUI (e.g. from a previous python version) holds the port,
+    # otherwise the tests would run against it
+    oq webui start -s &> \"runserver-\$GEM_PY_VERSION.log\" &
+    server=\$!
+    echo \"\$server\" > /tmp/server.pid
+    # sleep 4000000
+
+    # FIXME Grace time for openquake.server to be started asynchronously
+    # should be replaced by a timeboxed loop with an availability check
+    sleep 10
+
+    cd $GEM_GIT_PACKAGE
+    cp openquakeplatform/test/config/moon_config.py.tmpl openquakeplatform/test/config/moon_config.py
+    export GEM_OPT_PACKAGES=\"\$(python -c 'from openquakeplatform.settings import STANDALONE_APPS ; print(\",\".join(x for x in STANDALONE_APPS))')\"
+    export PYTHONPATH=\$(pwd)/openquakeplatform/test/config
+    export DISPLAY=:1
+    engine_reply=0
+    # poll every 5s, for up to 25 minutes
+    for ti in \$(seq 1 300); do
+        if curl --max-time 2 -s -o /dev/null -v http://127.0.0.1:8800/v1/ini_defaults ; then
+            engine_reply=1
+            break
+        fi
+        sleep 5
+    done
+    if [ \$engine_reply -ne 1 ]; then
+        echo \"ERROR: WebUI did not answer on port 8800 with \$GEM_PYTHON_VERSION\"
+        stop_webui || true
+        exit 1
+    fi
+    #sleep 40000
+    # python -m openquake.moon.nose_runner --failurecatcher dev_py3 -v -s --with-xunit --xunit-file=xunit-platform-dev_py3.xml openquakeplatform/test # || true
+
+    # REIMPLEMENT A METHOD TO EXTRACT test FOLDERS DYNAMICALLY
+    # test_list=\"\"
+    # $(declare -p app_repos)
+    # for app in \${GEM_OPT_PACKAGES/,/ }; do
+    #     app_reponame=\"\${app_repos[\${app/.*/}]}\"
+    #     if [ -d \"../\${app_reponame}/test\" ]; then
+    #          app_to_test=\"\${app_to_test} ../\${app_reponame}/test\"
+    #     fi
+    # done
+    pytest --tb=short -vs openquakeplatform/test ../oq-platform-ipt/openquakeplatform_ipt/test
+    echo \"=== \$GEM_PYTHON_VERSION: tests passed ===\"
+    sleep 3
+    #sleep 40000 || true
+    stop_webui
+    deactivate
+done
 "
 
     echo "_devtest_innervm_run: exit"
@@ -651,10 +702,6 @@ devtest_run () {
 
     copy_common dev
     copy_dev
-
-    if [ $inner_ret != 0 ]; then
-        ssh -t  $lxc_ip "cd ~/$GEM_GIT_PACKAGE; . platform-env/bin/activate ; killall runserver.sh"
-    fi
 
     if [ "$GEM_WAIT_BEFORE_CLOSE" = "true" ]; then
         if [ $inner_ret -ne 0 ]; then
