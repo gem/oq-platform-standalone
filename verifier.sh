@@ -431,21 +431,31 @@ install_with_reqs () {
     fi
 }
 
-# kill any process still listening on the WebUI port (8800)
-kill_port_8800 () {
-    local pids pid
-    if ! command -v lsof >/dev/null 2>&1; then
-        echo \"WARNING: lsof not available, cannot check port 8800\"
-        return 0
+# stop the WebUI with 'oq webui stop' (needs the engine venv active) and
+# check that it really stopped: no forced kill, if the WebUI is still
+# running or the 'oq webui start' process did not exit, return an error
+stop_webui () {
+    local server i
+    if ! oq webui stop; then
+        echo \"ERROR: 'oq webui stop' failed\"
+        return 1
     fi
-    pids=\"\$(sudo lsof -ti :8800 2>/dev/null || true)\"
-    if [ -n \"\$pids\" ]; then
-        for pid in \$pids; do
-            echo \"Killing PID \$pid using port 8800: \$(sudo ps -p \"\$pid\" -o args= 2>/dev/null || echo unknown)\"
+    if ! oq webui status | grep -qx stopped; then
+        echo \"ERROR: the WebUI is still running after 'oq webui stop'\"
+        return 1
+    fi
+    if [ -f /tmp/server.pid ]; then
+        server=\"\$(cat /tmp/server.pid)\"
+        # 'oq webui start' exits by itself once its server has stopped
+        for i in \$(seq 1 10); do
+            kill -0 \"\$server\" 2>/dev/null || break
+            sleep 1
         done
-        sudo kill \$pids 2>/dev/null || true
-        sleep 2
-        sudo kill -9 \$pids 2>/dev/null || true
+        if kill -0 \"\$server\" 2>/dev/null; then
+            echo \"ERROR: 'oq webui start' (PID \$server) still running after 'oq webui stop'\"
+            return 1
+        fi
+        rm -f /tmp/server.pid
     fi
 }
 
@@ -456,13 +466,9 @@ rem_sig_hand() {
     if [ \"\$GEM_WAIT_BEFORE_CLOSE\" = \"true\" ]; then
          sleep 200000 || true
     fi
-    if [ -f /tmp/server.pid ]; then
-         server=\$(cat /tmp/server.pid)
-         kill \$server
-         sleep 3
-         if kill -0 \$server >/dev/null 2>&1; then
-             kill -KILL \$server
-         fi
+    # the run is already failing: just try to stop the WebUI, if any
+    if command -v oq >/dev/null 2>&1; then
+        stop_webui || true
     fi
 }
 trap rem_sig_hand ERR
@@ -508,7 +514,6 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     echo \"cleanup environment\"
     rm -rf \"\$VENV_NAME\"
     sudo rm -rf /var/www/
-    kill_port_8800
     #run it
     \$GEM_PYTHON_VERSION -c \"import sys; print(sys.version)\"
     sleep 2
@@ -565,8 +570,9 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     cd \$HOME
     export TOOLS_DEV=\"True\"
     export EXTERNAL_TOOLS=\"True\"
-    # make sure no WebUI (e.g. from a previous python version) holds the port
-    kill_port_8800
+    # make sure no WebUI (e.g. from a previous python version) holds the port,
+    # otherwise the tests would run against it
+    stop_webui
     oq webui start -s &> \"runserver-\$GEM_PY_VERSION.log\" &
     server=\$!
     echo \"\$server\" > /tmp/server.pid
@@ -593,8 +599,7 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     if [ \$engine_reply -ne 1 ]; then
         echo \"ERROR: WebUI did not answer on port 8800 with \$GEM_PYTHON_VERSION\"
         tail -n 50 \"\$HOME/runserver-\$GEM_PY_VERSION.log\" || true
-        kill \$server 2>/dev/null || true
-        kill_port_8800
+        stop_webui || true
         exit 1
     fi
     #sleep 40000
@@ -613,11 +618,7 @@ for GEM_PYTHON_VERSION in $GEM_PYTHON_VERSIONS; do
     echo \"=== \$GEM_PYTHON_VERSION: tests passed ===\"
     sleep 3
     #sleep 40000 || true
-    kill \$server
-    sleep 3
-    if kill -0 \$server >/dev/null 2>&1; then
-        kill -KILL \$server
-    fi
+    stop_webui
     deactivate
 done
 "
